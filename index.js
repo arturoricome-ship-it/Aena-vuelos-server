@@ -6,6 +6,9 @@ const PORT = process.env.PORT || 3000;
 
 let cache = { llegadas: null, salidas: null, ts_llegadas: 0, ts_salidas: 0 };
 const CACHE_MS = 3 * 60 * 1000;
+// Cache independiente: nunca sustituye ni mezcla la respuesta histórica de Rampa.
+let cachePax = { llegadas: null, salidas: null, ts_llegadas: 0, ts_salidas: 0 };
+const inFlightPax = Object.create(null);
 
 let sessionCookie = '';
 let sessionTs = 0;
@@ -127,6 +130,29 @@ function esVuelingPuro(v) {
   const avion = (v.tipoAeronave || '').toUpperCase().trim();
   if (avion && !FLOTA_VUELING.some(f => avion.startsWith(f.substring(0,4)))) return false;
   return true;
+}
+
+// BA/EI/YW: identificar la compañía de la fila AENA, no una mera comercialización
+// en codigosCompania de una compañía ajena. Mantener el criterio VY existente.
+const PAX_OPERADORES = { BA: 'BAW', EI: 'EIN', YW: 'ANE' };
+function codigoPax(v) {
+  if (esVuelingPuro(v)) return 'VY';
+  const iata = String(v.iataCompania || '').trim().toUpperCase();
+  const oaci = String(v.oaciCompania || '').trim().toUpperCase();
+  if (iata && Object.hasOwn(PAX_OPERADORES, iata)) {
+    return (!oaci || PAX_OPERADORES[iata] === oaci) ? iata : '';
+  }
+  if (!iata && oaci) return Object.keys(PAX_OPERADORES).find(k => PAX_OPERADORES[k] === oaci) || '';
+  return '';
+}
+function deduplicarPax(vuelos, tipo) {
+  const vistos = new Set();
+  return vuelos.filter(v => {
+    const clave = [v.numero, tipo === 'llegadas' ? v.origen : v.destino, v.horaProg, v.esManana].join('|');
+    if (vistos.has(clave)) return false;
+    vistos.add(clave);
+    return true;
+  });
 }
 
 function limpiarCiudad(ciudad) {
@@ -266,7 +292,7 @@ function iniciarProgramadorHistorico() {
   }, 30 * 1000);
 }
 
-async function getVuelos(tipo) {
+async function getVuelos(tipo, perfil = "rampa") {
   const flightType = tipo === 'salidas' ? 'S' : 'L';
   const data = await fetchAena(flightType);
 
@@ -276,19 +302,21 @@ async function getVuelos(tipo) {
   const hoyStr = fechaAena(ahoraES);
   const mananaStr = fechaAena(madridDate(1));
 
-  const vueling = data.filter(v => {
-    if (!esVuelingPuro(v)) return false;
+  const vuelosPerfil = data.filter(v => {
+    if (perfil === "pax" ? !codigoPax(v) : !esVuelingPuro(v)) return false;
     if (v.fecha === hoyStr) return true;
     if (mostrarManana && v.fecha === mananaStr) return true;
     return false;
   });
 
-  console.log(`[vuelos] ${tipo} — total=${data.length} VYpuro=${vueling.length} mañana=${mostrarManana}`);
+  console.log(`[vuelos] ${tipo} — total=${data.length} perfil=${perfil} visibles=${vuelosPerfil.length} mañana=${mostrarManana}`);
 
   const ESTADOS_LLEGADAS = { 'INI': { t: 'Programado', c: 'e-scheduled' } };
   const ESTADOS_SALIDAS  = { 'INI': { t: 'Programado', c: 'e-scheduled'  } };
 
-  return vueling.map(v => {
+  const vuelos = vuelosPerfil.map(v => {
+    const codigo = perfil === "pax" ? codigoPax(v) : "VY";
+    const numero = codigo + v.numVuelo;
     const estadoCod = v.estado || 'SCH';
     const override = tipo === 'llegadas' ? ESTADOS_LLEGADAS[estadoCod] : ESTADOS_SALIDAS[estadoCod];
     let estado     = override || ESTADOS[estadoCod] || { t: estadoCod, c: 'e-scheduled' };
@@ -328,7 +356,7 @@ async function getVuelos(tipo) {
           salidaEspanya.setHours(h, m, 0, 0);
           if (salidaEspanya - ahoraEspanya > 12 * 60 * 60 * 1000) salidaEspanya.setDate(salidaEspanya.getDate() - 1);
           const minutosPasados = (ahoraEspanya - salidaEspanya) / 60000;
-          console.log(`[15min] VY${v.numVuelo} horaRef=${horaRef} minutos=${minutosPasados.toFixed(1)}`);
+          console.log(`[15min] ${numero} horaRef=${horaRef} minutos=${minutosPasados.toFixed(1)}`);
           if (minutosPasados >= 15) {
             estado = { t: 'En vuelo', c: 'e-active' };
           }
@@ -340,7 +368,7 @@ async function getVuelos(tipo) {
 
     if (tipo === 'llegadas') {
       return {
-        numero: 'VY' + v.numVuelo, origen: ciudad, horaProg,
+        numero, origen: ciudad, horaProg,
         horaReal: horaEst !== horaProg ? horaEst : '',
         sala:  (v.salaPrimera  && v.salaPrimera  !== 'null') ? v.salaPrimera  : '',
         cinta: (v.cintaPrimera && v.cintaPrimera !== 'null') ? v.cintaPrimera : '',
@@ -348,7 +376,7 @@ async function getVuelos(tipo) {
       };
     } else {
       return {
-        numero: 'VY' + v.numVuelo, destino: ciudad, horaProg,
+        numero, destino: ciudad, horaProg,
         horaReal: horaEst !== horaProg ? horaEst : '',
         puerta: (v.puertaPrimera && v.puertaPrimera !== 'null') ? v.puertaPrimera : '',
         estado: estado.t, estadoClass: estado.c, estadoCod, esManana
@@ -358,6 +386,7 @@ async function getVuelos(tipo) {
     if (a.esManana !== b.esManana) return a.esManana ? 1 : -1;
     return a.horaProg.localeCompare(b.horaProg);
   });
+  return perfil === 'pax' ? deduplicarPax(vuelos, tipo) : vuelos;
 }
 
 app.get('/health', (req, res) => res.json({ ok: true, session: !!sessionCookie, sheets: !!SHEETS_WEBHOOK_URL }));
@@ -365,6 +394,7 @@ app.get('/health', (req, res) => res.json({ ok: true, session: !!sessionCookie, 
 app.get('/refresh', (req, res) => {
   cache.llegadas = null; cache.salidas = null;
   cache.ts_llegadas = 0; cache.ts_salidas = 0;
+  cachePax = { llegadas: null, salidas: null, ts_llegadas: 0, ts_salidas: 0 };
   res.json({ ok: true, msg: 'Cache limpiado' });
 });
 
@@ -428,6 +458,27 @@ app.get('/vuelos', async (req, res) => {
     console.error(`[error] ${tipo}:`, err.message);
     if (cache[tipo]) return res.json({ ok: true, vuelos: cache[tipo], cached: true, stale: true });
     res.json({ ok: false, error: err.message });
+  }
+});
+
+// Ruta adicional; los clientes actuales continúan consultando /vuelos sin cambios.
+app.get('/vuelos-pax', async (req, res) => {
+  const tipo = req.query.tipo || 'llegadas';
+  if (!['llegadas', 'salidas'].includes(tipo)) return res.status(400).json({ ok: false, error: 'Tipo de vuelo no válido' });
+  const tsKey = `ts_${tipo}`;
+  if (cachePax[tipo] && Date.now() - cachePax[tsKey] < CACHE_MS) {
+    return res.json({ ok: true, vuelos: cachePax[tipo], cached: true, total: cachePax[tipo].length, perfil: 'pax', actualizado: cachePax[tsKey] });
+  }
+  try {
+    if (!inFlightPax[tipo]) inFlightPax[tipo] = getVuelos(tipo, 'pax').then(vuelos => {
+      cachePax[tipo] = vuelos; cachePax[tsKey] = Date.now(); return vuelos;
+    }).finally(() => { delete inFlightPax[tipo]; });
+    const vuelos = await inFlightPax[tipo];
+    res.json({ ok: true, vuelos, cached: false, total: vuelos.length, perfil: 'pax', actualizado: cachePax[tsKey] });
+  } catch (err) {
+    console.error(`[error] pax ${tipo}:`, err.message);
+    if (cachePax[tipo]) return res.json({ ok: true, vuelos: cachePax[tipo], cached: true, stale: true, perfil: 'pax', actualizado: cachePax[tsKey] });
+    res.status(502).json({ ok: false, error: 'No se pudieron consultar los vuelos Pax' });
   }
 });
 
