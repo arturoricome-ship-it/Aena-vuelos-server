@@ -132,18 +132,81 @@ function esVuelingPuro(v) {
   return true;
 }
 
-// BA/EI/YW: identificar la compañía de la fila AENA, no una mera comercialización
-// en codigosCompania de una compañía ajena. Mantener el criterio VY existente.
+// PAX: AENA conserva el operador de Air Nostrum en los primeros códigos
+// aunque el número comercial sea IB: YW,ANE,,IB,ANE,IBE.
 const PAX_OPERADORES = { BA: 'BAW', EI: 'EIN', YW: 'ANE' };
+function campoAena(value) {
+  const s = String(value || '').trim().toUpperCase();
+  return s === 'NULL' || s === 'UNDEFINED' ? '' : s;
+}
+function esAirNostrum(v) {
+  const iata = campoAena(v.iataCompania), oaci = campoAena(v.oaciCompania);
+  const [opIata, opOaci] = String(v.codigosCompania || '').split(',').map(campoAena);
+  const directo = (iata === 'YW' && (!oaci || oaci === 'ANE')) || (!iata && oaci === 'ANE');
+  // El IB comercial solo se acepta cuando el operador YW/ANE es explícito.
+  const regionalIB = iata === 'IB' && (!oaci || oaci === 'IBE' || oaci === 'ANE') && opIata === 'YW' && opOaci === 'ANE';
+  return directo || regionalIB;
+}
 function codigoPax(v) {
+  if (esAirNostrum(v)) return campoAena(v.iataCompania) === 'IB' ? 'IB' : 'YW';
   if (esVuelingPuro(v)) return 'VY';
-  const iata = String(v.iataCompania || '').trim().toUpperCase();
-  const oaci = String(v.oaciCompania || '').trim().toUpperCase();
+  const iata = campoAena(v.iataCompania), oaci = campoAena(v.oaciCompania);
+  const [opIata, opOaci] = String(v.codigosCompania || '').split(',').map(campoAena);
   if (iata && Object.hasOwn(PAX_OPERADORES, iata)) {
-    return (!oaci || PAX_OPERADORES[iata] === oaci) ? iata : '';
+    if (oaci && PAX_OPERADORES[iata] !== oaci) return '';
+    if (opIata && opIata !== iata) return '';
+    if (opOaci && opOaci !== PAX_OPERADORES[iata]) return '';
+    return iata;
   }
-  if (!iata && oaci) return Object.keys(PAX_OPERADORES).find(k => PAX_OPERADORES[k] === oaci) || '';
+  if (!iata && oaci) return Object.keys(PAX_OPERADORES).find(k => PAX_OPERADORES[k] === oaci && (!opIata || opIata === k) && (!opOaci || opOaci === oaci)) || '';
   return '';
+}
+function claveFisica(v) {
+  const fecha = campoAena(v.fecha), direccion = campoAena(v.tipoVuelo), aeropuerto = campoAena(v.iataAena), otro = campoAena(v.iataOtro);
+  const programada = campoAena(v.horaProgramada).substring(0,5), avion = campoAena(v.tipoAeronave);
+  // No agrupar si faltan identificadores de ruta, dirección, horario o aeronave.
+  if (![fecha,direccion,aeropuerto,otro,programada,avion].every(Boolean)) return '';
+  return [fecha,direccion,aeropuerto,otro,programada,avion].join('|');
+}
+function correlacionRegional(a, b) {
+  const ka = claveFisica(a), kb = claveFisica(b);
+  if (!ka || ka !== kb) return false;
+  const ea = campoAena(a.horaEstimada).substring(0,5), eb = campoAena(b.horaEstimada).substring(0,5);
+  const fa = campoAena(a.fechaEstimada), fb = campoAena(b.fechaEstimada);
+  if (ea && eb && ea !== eb || fa && fb && fa !== fb) return false;
+  let coincidencias = 0;
+  for(const k of ['puertaPrimera','cintaPrimera','mostradorDesde','mostradorHasta']) {
+    const x = campoAena(a[k]), y = campoAena(b[k]);
+    if (x && y && x !== y) return false;
+    if (x && y && x === y) coincidencias++;
+  }
+  // Una puerta/cinta/mostrador común confirma la coincidencia operativa.
+  // Antes de la asignación, aceptar solo el patrón de código compartido observado
+  // BA7xxx/VY5xxx, en aeronave regional, con hora estimada también coincidente.
+  const numero = String(b.numVuelo || '');
+  const regional = /^(CRJ|AT[47]|ATR)/.test(campoAena(a.tipoAeronave));
+  const alias = (campoAena(b.iataCompania) === 'BA' && /^7\d{3}$/.test(numero)) || (campoAena(b.iataCompania) === 'VY' && /^5\d{3}$/.test(numero));
+  const mismaNumeracion = esAirNostrum(b) && campoAena(a.numVuelo) === campoAena(b.numVuelo);
+  return mismaNumeracion || coincidencias > 0 || (regional && alias && ea && ea === eb);
+}
+function seleccionarPax(data) {
+  const candidatos = data.filter(v => !!codigoPax(v));
+  const regionales = candidatos.filter(esAirNostrum);
+  // Si el mismo vuelo regional tiene tanto registro IB como YW con el mismo
+  // número y firma física, conservar el número IB comercial, no dos movimientos.
+  const reales = regionales.filter(v => !(campoAena(v.iataCompania) !== 'IB' && regionales.some(w => campoAena(w.iataCompania) === 'IB' && campoAena(w.numVuelo) === campoAena(v.numVuelo) && correlacionRegional(w,v))));
+  const unicos = new Map();
+  for(const v of reales) { const firma = claveFisica(v); const clave = firma ? firma + '|' + campoAena(v.numVuelo) : v; if(!unicos.has(clave))unicos.set(clave,v); }
+  const canonicos = [...unicos.values()];
+  return candidatos.filter(v => {
+    if (esAirNostrum(v)) return canonicos.includes(v);
+    // Solo eliminar el alias si encontramos una única coincidencia regional
+    // respaldada por la ruta/hora/aeronave y datos operativos.
+    const marketing = campoAena(v.iataCompania);
+    if (marketing !== 'BA' && marketing !== 'VY' && marketing !== 'EI') return true;
+    const coincidencias = canonicos.filter(w => correlacionRegional(w,v));
+    return coincidencias.length !== 1;
+  });
 }
 function deduplicarPax(vuelos, tipo) {
   const vistos = new Set();
@@ -302,12 +365,8 @@ async function getVuelos(tipo, perfil = "rampa") {
   const hoyStr = fechaAena(ahoraES);
   const mananaStr = fechaAena(madridDate(1));
 
-  const vuelosPerfil = data.filter(v => {
-    if (perfil === "pax" ? !codigoPax(v) : !esVuelingPuro(v)) return false;
-    if (v.fecha === hoyStr) return true;
-    if (mostrarManana && v.fecha === mananaStr) return true;
-    return false;
-  });
+  const visiblesPorFecha = data.filter(v => v.fecha === hoyStr || (mostrarManana && v.fecha === mananaStr));
+  const vuelosPerfil = perfil === "pax" ? seleccionarPax(visiblesPorFecha) : visiblesPorFecha.filter(esVuelingPuro);
 
   console.log(`[vuelos] ${tipo} — total=${data.length} perfil=${perfil} visibles=${vuelosPerfil.length} mañana=${mostrarManana}`);
 
