@@ -75,6 +75,18 @@ function matchBoard(callsign,op,route,board,now){
  return null;
 }
 async function json(url,timeout=10000){const headers={'Accept':'application/json','User-Agent':'CTA-Alicante-Radar-Beta/1.0'};if(new URL(url).hostname==='api.adsb.lol'&&process.env.ADSB_LOL_API_KEY)headers['x-api-key']=process.env.ADSB_LOL_API_KEY;const r=await fetch(url,{headers,signal:AbortSignal.timeout(timeout)});if(!r.ok){const e=new Error('HTTP '+r.status);e.status=r.status;e.retry=r.headers.get('Retry-After');throw e}return r.json()}
+// Whitelist only documented, optional readsb fields from the existing snapshot.
+function flightTelemetry(p){
+ const num=(k,min=-Infinity,max=Infinity)=>Number.isFinite(p[k])&&p[k]>=min&&p[k]<=max?p[k]:null;
+ const txt=k=>str(p[k]).slice(0,120)||null;
+ return {model:txt('desc'),operator:txt('ownOp'),manufactureYear:txt('year'),icao24:txt('hex'),icaoType:txt('t'),
+  geometricAltitude:num('alt_geom',-2000,70000),verticalRate:num('baro_rate',-20000,20000),geometricRate:num('geom_rate',-20000,20000),
+  groundSpeed:num('gs',0,1200),indicatedSpeed:num('ias',0,1000),trueAirspeed:num('tas',0,1200),mach:num('mach',0,3),
+  track:num('track',0,360),trueHeading:num('true_heading',0,360),magHeading:num('mag_heading',0,360),
+  selectedAltitude:num('nav_altitude_mcp',-2000,70000),fmsAltitude:num('nav_altitude_fms',-2000,70000),selectedHeading:num('nav_heading',0,360),
+  outsideTemp:num('oat',-110,80),totalTemp:num('tat',-110,100),windDirection:num('wd',0,360),windSpeed:num('ws',0,250),
+  qnh:num('nav_qnh',800,1100),roll:num('roll',-180,180),signal:num('rssi',-120,0),positionAge:num('seen_pos',0,180),positionSource:txt('type')};
+}
 function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now()}){
  let board=[],boardAt=0,boardWarning='',planes=[],adsbAt=0,adsbWarn='',lastBoard=0,lastAdsb=0,blockedUntil=0,loadingBoard=null,loadingAdsb=null,lastLocal=0,localAt=0,localSamples=[];
  let weather=null,lastWeather=0,loadingWeather=null;
@@ -145,7 +157,7 @@ function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now
     const km=Math.hypot((p.lat-38.2822)*111.32,(p.lon+0.558156)*111.32*Math.cos(38.2822*Math.PI/180));
     if(km>250*1.852&&!match)return null;
     const final=r||match.row,row=match?.row;
-    return {id:str(p.hex)||cs,callsign:cs,op,company:NAMES[op],number:row?.number||null,link:row?.id||null,confidence:match?.confidence||'ruta indicativa',origin:final.origin,destination:final.destination,direction:final.direction,lat:p.lat,lon:p.lon,heading:Number.isFinite(p.track)?p.track:null,altitude:p.alt_baro??null,speed:p.gs??null,type:str(p.t),registration:str(p.r),positionAt:p.positionAt,gate:row?.gate||'',parking:row?.parking||'',target:row?.target??null,timeKind:row?.timeKind||null};
+    return {id:str(p.hex)||cs,callsign:cs,op,company:NAMES[op],number:row?.number||null,link:row?.id||null,confidence:match?.confidence||'ruta indicativa',origin:final.origin,destination:final.destination,direction:final.direction,lat:p.lat,lon:p.lon,heading:Number.isFinite(p.track)?p.track:null,altitude:p.alt_baro??null,speed:p.gs??null,type:str(p.t),registration:str(p.r),positionAt:p.positionAt,telemetry:flightTelemetry(p),gate:row?.gate||'',parking:row?.parking||'',target:row?.target??null,timeKind:row?.timeKind||null};
    })));
    planes=results.filter(Boolean);adsbWarn=warning;
   }catch(e){if(e.status===429){const n=Number(e.retry);blockedUntil=now+Math.max(PERIOD,Number.isFinite(n)&&n>0?n*1000:3600000);adsbWarn='Límite gratuito ADS-B alcanzado; reintento diferido.'}else adsbWarn='No se ha podido actualizar ADS-B. Las posiciones anteriores pueden estar desfasadas.'}})().finally(()=>{loadingAdsb=null});
