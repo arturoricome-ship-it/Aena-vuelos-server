@@ -562,6 +562,9 @@ app.get('/debug-vy', async (req, res) => {
   } catch(e) { res.json({ ok: false, error: e.message }); }
 });
 
+// Radar beta separado: no modifica los endpoints existentes.
+require('./radar-cta').register(app, { fetchAena, selectPax: seleccionarPax });
+
 app.listen(PORT, () => {
   console.log(`[server] Puerto ${PORT}`);
   console.log(`[historico] Sheets configurado: ${!!SHEETS_WEBHOOK_URL}`);
