@@ -1,10 +1,11 @@
 'use strict';
 // Radar beta: isolated endpoint. Sources: adsb.lol ODbL 1.0; Virtual Radar Server standing-data CC0; AENA public arrivals/departures.
-// No writes to Sheets, no persistent flight archive, no provider API key.
+// No writes to Sheets, no persistent flight archive, provider key only from server environment.
 const NAMES={VLG:'Vueling',EIN:'Aer Lingus',ANE:'Air Nostrum',IBE:'Iberia',BAW:'British Airways'};
 const IATA={VLG:'VY',EIN:'EI',ANE:'YW',IBE:'IB',BAW:'BA'};
 const ORIGIN='https://arturoricome-ship-it.github.io';
 const LOCAL_URL='https://api.adsb.lol/v2/lat/38.2822/lon/-0.558156/dist/250';
+const METAR_URL='https://aviationweather.gov/api/data/metar?ids=LEAL&format=json';
 const CALLSIGN_URL='https://api.adsb.lol/v2/callsign/';
 const ROUTE_INDEX=require('./radar-routes.json').routes;
 const LOCAL_PERIOD=16*60*1000;
@@ -73,9 +74,14 @@ function matchBoard(callsign,op,route,board,now){
  if(route&&routeRows.length===1&&(routeRows[0].done||IN_FLIGHT.has(routeRows[0].state)))return {row:routeRows[0],confidence:'probable'};
  return null;
 }
-async function json(url,timeout=10000){const r=await fetch(url,{headers:{'Accept':'application/json','User-Agent':'CTA-Alicante-Radar-Beta/1.0'},signal:AbortSignal.timeout(timeout)});if(!r.ok){const e=new Error('HTTP '+r.status);e.status=r.status;e.retry=r.headers.get('Retry-After');throw e}return r.json()}
+async function json(url,timeout=10000){const headers={'Accept':'application/json','User-Agent':'CTA-Alicante-Radar-Beta/1.0'};if(new URL(url).hostname==='api.adsb.lol'&&process.env.ADSB_LOL_API_KEY)headers['x-api-key']=process.env.ADSB_LOL_API_KEY;const r=await fetch(url,{headers,signal:AbortSignal.timeout(timeout)});if(!r.ok){const e=new Error('HTTP '+r.status);e.status=r.status;e.retry=r.headers.get('Retry-After');throw e}return r.json()}
 function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now()}){
  let board=[],boardAt=0,boardWarning='',planes=[],adsbAt=0,adsbWarn='',lastBoard=0,lastAdsb=0,blockedUntil=0,loadingBoard=null,loadingAdsb=null,lastLocal=0,localAt=0,localSamples=[];
+ let weather=null,lastWeather=0,loadingWeather=null;
+ async function refreshWeather(now){
+  if(loadingWeather)return loadingWeather;if(lastWeather&&now-lastWeather<30*60000)return;lastWeather=now;
+  loadingWeather=(async()=>{try{const d=await fetchJSON(METAR_URL,8000);const m=Array.isArray(d)?d.find(x=>x.icaoId==='LEAL'):null;if(m&&Number.isFinite(m.obsTime)&&Number.isFinite(m.temp))weather={observedAt:m.obsTime*1000,temp:m.temp,category:['VFR','MVFR','IFR','LIFR'].includes(m.fltCat)?m.fltCat:null,windDirection:m.wdir??null,windSpeed:m.wspd??null}}catch(e){}})().finally(()=>{loadingWeather=null});return loadingWeather;
+ }
  const discoveredRoutes=new Map();
  const routeCache=new Map();
  async function lookup(cs,now){
@@ -146,8 +152,8 @@ function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now
   return loadingAdsb;
  }
  return async function getRadar(){
-  const now=clock();await refreshBoard(now);await refreshPositions(clock());
-  const current=clock();return {ok:true,board,planes:planes.filter(p=>current-p.positionAt<=10*60000),boardAt,adsbAt,localAt,coverage:'global-callsign',routeIndexSize:Object.keys(ROUTE_INDEX).length,boardWarning,adsbWarning:adsbWarn,refreshSeconds:PERIOD/1000,now:current,sources:{positions:'adsb.lol (ODbL 1.0)',routes:'VRS standing-data (CC0)',times:'AENA'}};
+  const now=clock();const w=refreshWeather(now);await refreshBoard(now);await refreshPositions(clock());await w;
+  const current=clock();return {ok:true,board,planes:planes.filter(p=>current-p.positionAt<=10*60000),boardAt,adsbAt,localAt,adsbAuthenticated:!!process.env.ADSB_LOL_API_KEY,weather:weather&&current-weather.observedAt<2*3600000?weather:null,coverage:'global-callsign',routeIndexSize:Object.keys(ROUTE_INDEX).length,boardWarning,adsbWarning:adsbWarn,refreshSeconds:PERIOD/1000,now:current,sources:{positions:'adsb.lol (ODbL 1.0)',routes:'VRS standing-data (CC0)',times:'AENA'}};
  };
 }
 function register(app,options){
