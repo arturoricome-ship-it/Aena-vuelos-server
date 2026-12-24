@@ -42,10 +42,17 @@ function makeBoard(data,dir,now){
   const sched=localEpoch(v.fecha,v.horaProgramada),est=localEpoch(str(v.fechaEstimada)||v.fecha,v.horaEstimada);
   const target=est??sched;if(target===null||target<now-8*3600000||target>now+36*3600000)continue;
   const number=(marketing||IATA[op])+str(v.numVuelo),other=upper(v.iataOtro),state=upper(v.estado)||'SCH';
-  rows.push({id:[dir,number,v.fecha,v.horaProgramada,other].join('|'),number,op,company:NAMES[op],direction:dir,other,city:str(v.ciudadIataOtro)||other,origin:dir==='in'?other:'ALC',destination:dir==='in'?'ALC':other,scheduled:sched,estimated:est,target,timeKind:est!==null?'estimada':'programada',state,done:dir==='in'?DONE_IN.has(state):IN_FLIGHT.has(state)||['FNL','FIN'].includes(state),cancelled:CANCELLED.has(state),gate:[str(v.puertaPrimera),str(v.puertaSegunda)].filter(Boolean).join(' / '),parking:stand(v),belt:[str(v.cintaPrimera),str(v.cintaSegunda)].filter(Boolean).join(' / '),terminal:str(v.terminal),type:str(v.tipoAeronave)});
+  rows.push({id:[dir,number,v.fecha,v.horaProgramada,other].join('|'),number,op,company:NAMES[op],direction:dir,other,city:str(v.ciudadIataOtro)||other,origin:dir==='in'?other:'ALC',destination:dir==='in'?'ALC':other,scheduled:sched,estimated:est,target,timeKind:est!==null&&(est!==sched||IN_FLIGHT.has(state)||DONE_IN.has(state))?'estimada':'programada',state,done:dir==='in'?DONE_IN.has(state):IN_FLIGHT.has(state)||['FNL','FIN'].includes(state),cancelled:CANCELLED.has(state),gate:[str(v.puertaPrimera),str(v.puertaSegunda)].filter(Boolean).join(' / '),parking:stand(v),belt:[str(v.cintaPrimera),str(v.cintaSegunda)].filter(Boolean).join(' / '),terminal:str(v.terminal),type:str(v.tipoAeronave)});
+ }
+ // AENA sometimes publishes a Vueling flight twice as IB5xxx with an apparently
+ // Iberia operator field; collapse only unique, fully corroborated physical matches.
+ const aliases=new Set();
+ for(const r of rows.filter(x=>x.op==='IBE'&&/^IB5\d{3}$/.test(x.number))){
+  const m=rows.filter(x=>x.op==='VLG'&&x.direction===r.direction&&x.other===r.other&&x.scheduled!==null&&x.scheduled===r.scheduled&&x.estimated===r.estimated&&x.type&&x.type===r.type&&['gate','parking','belt'].every(k=>!x[k]||!r[k]||x[k]===r[k]));
+  if(m.length===1){const original=m[0];original.aliases=[...new Set([...(original.aliases||[]),r.number])];aliases.add(r.id)}
  }
  // Prefer IB marketed regional record to exactly matching YW counterpart only.
- const seen=new Set();return rows.filter(r=>!(r.op==='ANE'&&r.number.startsWith('YW')&&rows.some(x=>x.op==='ANE'&&x.number==='IB'+r.number.slice(2)&&x.other===r.other&&x.scheduled===r.scheduled&&x.type===r.type))).filter(r=>{let k=[r.direction,r.number,r.other,r.scheduled].join('|');if(seen.has(k))return false;seen.add(k);return true});
+ const seen=new Set();return rows.filter(r=>!aliases.has(r.id)).filter(r=>!(r.op==='ANE'&&r.number.startsWith('YW')&&rows.some(x=>x.op==='ANE'&&x.number==='IB'+r.number.slice(2)&&x.other===r.other&&x.scheduled===r.scheduled&&x.type===r.type))).filter(r=>{let k=[r.direction,r.number,r.other,r.scheduled].join('|');if(seen.has(k))return false;seen.add(k);return true});
 }
 function routeALC(route){
  const airports=route?._airports;
