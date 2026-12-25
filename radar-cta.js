@@ -65,14 +65,58 @@ function routeALC(route){
  if(!a||!b||a===b||!(a==='ALC'||b==='ALC'))return null;
  return {origin:a,destination:b,direction:b==='ALC'?'in':'out',other:b==='ALC'?a:b};
 }
-function matchBoard(callsign,op,route,board,now){
+function distanceNm(p){
+ if(!Number.isFinite(p?.lat)||!Number.isFinite(p?.lon))return null;
+ const rad=Math.PI/180,a=38.2822*rad,b=p.lat*rad,h=Math.sin((b-a)/2)**2+Math.cos(a)*Math.cos(b)*Math.sin((p.lon+.558156)*rad/2)**2;
+ return 3440.065*2*Math.asin(Math.min(1,Math.sqrt(h)));
+}
+function movingFromALC(p){
+ if(!Number.isFinite(p?.track)||!Number.isFinite(p?.lat)||!Number.isFinite(p?.lon))return false;
+ const rad=Math.PI/180,lon=(p.lon+.558156)*rad,a=38.2822*rad,b=p.lat*rad;
+ const bearing=(Math.atan2(Math.sin(lon)*Math.cos(b),Math.cos(a)*Math.sin(b)-Math.sin(a)*Math.cos(b)*Math.cos(lon))/rad+360)%360;
+ return Math.abs(((p.track-bearing+540)%360)-180)<95;
+}
+function matchBoard(callsign,op,route,board,now,p=null){
  let n=callsign.slice(3).replace(/^0+(?=\d)/,'');
- const active=board.filter(r=>r.op===op&&!r.cancelled&&(r.direction==='in'?!r.done&&r.target>=now-45*60000&&r.target<=now+6*3600000&&(IN_FLIGHT.has(r.state)||r.state==='SCH'||r.state==='HOR'||r.state==='DEL'):r.target>=now-6*3600000&&r.target<=now+30*60000&&(IN_FLIGHT.has(r.state)||r.done||['SCH','HOR','DEL','TXI','BOR','EMB'].includes(r.state))));
+ // Exact commercial number, only within a credible time window and operating airline.
+ // For an alphanumeric indicativo, future scheduled services on the same route
+ // must not prevent matching the sole aircraft already reported in flight.
+ const active=board.filter(r=>r.op===op&&!r.cancelled&&Number.isFinite(r.target)&&(r.direction==='in'?!r.done&&r.target>=now-45*60000&&r.target<=now+6*3600000:r.target>=now-6*3600000&&r.target<=now+30*60000));
  const routeRows=route?active.filter(r=>r.direction===route.direction&&r.other===route.other):active;
  const exact=routeRows.filter(r=>/^\d+$/.test(n)&&r.number.slice(2).replace(/^0+(?=\d)/,'')===n);
  if(exact.length===1)return {row:exact[0],confidence:'indicativo'};
- if(route&&routeRows.length===1&&(routeRows[0].done||IN_FLIGHT.has(routeRows[0].state)))return {row:routeRows[0],confidence:'probable'};
+ if(!route||!p)return null;
+ // Do not infer identity merely from route, future schedules or parked aircraft.
+ const dist=distanceNm(p),airborne=Number.isFinite(p.alt_baro)&&p.alt_baro>1000&&Number.isFinite(p.gs)&&p.gs>100;
+ if(dist===null||!airborne)return null;
+ const compatible=r=>!r.type||!p.t||upper(r.type)===upper(p.t);
+ // Compare the remaining / elapsed time against broad physical plausibility,
+ // not an ETA prediction. The time shown to users always comes from AENA.
+ const minutes=dist/Math.max(180,p.gs)*60;
+ const near=(r,slack)=>Math.abs((r.target-now)/60000*(r.direction==='in'?1:-1)-minutes)<=slack+minutes*.5;
+ const confirmed=routeRows.filter(r=>IN_FLIGHT.has(r.state)&&compatible(r)&&near(r,50));
+ if(confirmed.length===1)return {row:confirmed[0],confidence:'probable'};
+ if(confirmed.length>1)return null;
+ // A departing aircraft can already be airborne while AENA still says
+ // gate closed/taxiing. Match only a unique very recent departure with
+ // identical declared type, departure trajectory and plausible elapsed time.
+ if(route.direction==='out'&&dist<=120&&movingFromALC(p)){
+  const recent=routeRows.filter(r=>['CER','GCL','CLO','TXI'].includes(r.state)&&r.type&&p.t&&upper(r.type)===upper(p.t)&&r.target<=now+5*60000&&r.target>=now-45*60000&&near(r,22));
+  if(recent.length===1)return {row:recent[0],confidence:'probable'};
+ }
  return null;
+}
+function resolveLinks(results){
+ // A single board row may not acquire two different aircraft. Exact numeric
+ // evidence wins over a route-based inference; ties remain unlinked.
+ const groups=new Map();
+ for(const p of results){if(!p.link)continue;const list=groups.get(p.link)||[];list.push(p);groups.set(p.link,list)}
+ for(const group of groups.values()){
+  if(group.length<2)continue;
+  const exact=group.filter(p=>p.confidence==='indicativo'),keep=exact.length===1?exact[0]:null;
+  for(const p of group){if(p===keep)continue;p.number=null;p.link=null;p.confidence='ruta indicativa';p.gate='';p.parking='';p.target=null;p.timeKind=null}
+ }
+ return results.filter(p=>p.link||distanceNm(p)<=250);
 }
 async function json(url,timeout=10000){const headers={'Accept':'application/json','User-Agent':'CTA-Alicante-Radar-Beta/1.0'};if(new URL(url).hostname==='api.adsb.lol'&&process.env.ADSB_LOL_API_KEY)headers['x-api-key']=process.env.ADSB_LOL_API_KEY;const r=await fetch(url,{headers,signal:AbortSignal.timeout(timeout)});if(!r.ok){const e=new Error('HTTP '+r.status);e.status=r.status;e.retry=r.headers.get('Retry-After');throw e}return r.json()}
 // Whitelist only documented, optional readsb fields from the existing snapshot.
@@ -149,7 +193,7 @@ function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now
     const cs=upper(p.flight),op=cs.slice(0,3);
     let r=knownRoute(cs),vrs=null;
     if(!r){vrs=await lookup(cs,now);r=routeALC(vrs);if(r&&discoveredRoutes.size<200)discoveredRoutes.set(cs,[r.origin,r.destination])}
-    const match=matchBoard(cs,op,r,board,now);
+    const match=matchBoard(cs,op,r,board,now,p);
     if(vrs?._airports?.length===2&&!r)return null;
     if(!r&&!match)return null;
     // A wide-area lookup is only a likely ALC movement when an active/plausible
@@ -159,13 +203,13 @@ function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now
     const final=r||match.row,row=match?.row;
     return {id:str(p.hex)||cs,callsign:cs,op,company:NAMES[op],number:row?.number||null,link:row?.id||null,confidence:match?.confidence||'ruta indicativa',origin:final.origin,destination:final.destination,direction:final.direction,lat:p.lat,lon:p.lon,heading:Number.isFinite(p.track)?p.track:null,altitude:p.alt_baro??null,speed:p.gs??null,type:str(p.t),registration:str(p.r),positionAt:p.positionAt,telemetry:flightTelemetry(p),gate:row?.gate||'',parking:row?.parking||'',target:row?.target??null,timeKind:row?.timeKind||null};
    })));
-   planes=results.filter(Boolean);adsbWarn=warning;
+   planes=resolveLinks(results.filter(Boolean));adsbWarn=warning;
   }catch(e){if(e.status===429){const n=Number(e.retry);blockedUntil=now+Math.max(PERIOD,Number.isFinite(n)&&n>0?n*1000:3600000);adsbWarn='Límite gratuito ADS-B alcanzado; reintento diferido.'}else adsbWarn='No se ha podido actualizar ADS-B. Las posiciones anteriores pueden estar desfasadas.'}})().finally(()=>{loadingAdsb=null});
   return loadingAdsb;
  }
  return async function getRadar(){
   const now=clock();const w=refreshWeather(now);await refreshBoard(now);await refreshPositions(clock());await w;
-  const current=clock();return {ok:true,board,planes:planes.filter(p=>current-p.positionAt<=10*60000),boardAt,adsbAt,localAt,adsbAuthenticated:!!process.env.ADSB_LOL_API_KEY,weather:weather&&current-weather.observedAt<2*3600000?weather:null,coverage:'global-callsign',routeIndexSize:Object.keys(ROUTE_INDEX).length,boardWarning,adsbWarning:adsbWarn,refreshSeconds:PERIOD/1000,now:current,sources:{positions:'adsb.lol (ODbL 1.0)',routes:'VRS standing-data (CC0)',times:'AENA'}};
+  const current=clock();return {ok:true,board,planes:planes.filter(p=>current-p.positionAt<=10*60000),boardAt,adsbAt,localAt,adsbAuthenticated:!!process.env.ADSB_LOL_API_KEY,weather:weather&&current-weather.observedAt<2*3600000?weather:null,coverage:'global-callsign',matchingVersion:5,routeIndexSize:Object.keys(ROUTE_INDEX).length,boardWarning,adsbWarning:adsbWarn,refreshSeconds:PERIOD/1000,now:current,sources:{positions:'adsb.lol (ODbL 1.0)',routes:'VRS standing-data (CC0)',times:'AENA'}};
  };
 }
 function register(app,options){
@@ -176,4 +220,4 @@ function register(app,options){
   try{res.json(await get())}catch(e){res.status(502).json({ok:false,error:'Radar no disponible temporalmente'})}
  });
 }
-module.exports={register,createRadar,makeBoard,localEpoch,airline,routeALC,matchBoard};
+module.exports={register,createRadar,makeBoard,localEpoch,airline,routeALC,matchBoard,resolveLinks};
