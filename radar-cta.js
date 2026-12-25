@@ -1,8 +1,6 @@
 'use strict';
 // Radar beta: isolated endpoint. Sources: adsb.lol ODbL 1.0; Virtual Radar Server standing-data CC0; AENA public arrivals/departures.
 // No writes to Sheets, no persistent flight archive, provider key only from server environment.
-const MF=require('./radar-mf');
-const ICAO_IATA=require('./airport-icao-iata.json');
 const NAMES={VLG:'Vueling',EIN:'Aer Lingus',ANE:'Air Nostrum',IBE:'Iberia',BAW:'British Airways'};
 const IATA={VLG:'VY',EIN:'EI',ANE:'YW',IBE:'IB',BAW:'BA'};
 const ORIGIN='https://arturoricome-ship-it.github.io';
@@ -73,16 +71,6 @@ function distanceNm(p){
  const rad=Math.PI/180,a=38.2822*rad,b=p.lat*rad,h=Math.sin((b-a)/2)**2+Math.cos(a)*Math.cos(b)*Math.sin((p.lon+.558156)*rad/2)**2;
  return 3440.065*2*Math.asin(Math.min(1,Math.sqrt(h)));
 }
-function betweenNm(a,b,c,d){const t=Math.PI/180,h=Math.sin((c-a)*t/2)**2+Math.cos(a*t)*Math.cos(c*t)*Math.sin((d-b)*t/2)**2;return 3440.065*2*Math.asin(Math.min(1,Math.sqrt(h)))}
-function plausibleRoute(p,route,board,now){
- if(!route||!Number.isFinite(p.lat)||!Number.isFinite(p.lon))return false;
- const d=distanceNm(p),coords=AIRPORT_COORDS[route.other];if(!coords||d===null)return false;
- const length=betweenNm(38.2822,-.558156,...coords),remaining=betweenNm(p.lat,p.lon,...coords);
- // Allow normal detours, not arbitrary overflights outside an ALC route.
- if(d+remaining>length*1.6+120)return false;
- const rows=board.filter(r=>r.op===upper(p.flight).slice(0,3)&&r.direction===route.direction&&r.other===route.other&&!r.cancelled&&(!r.type||!p.t||aircraftType(r.type)===aircraftType(p.t)));
- return rows.some(r=>route.direction==='in'?!r.done&&r.target>=now-90*60000&&r.target<=now+Math.max(3, length/250+1)*3600000:r.target>=now-Math.max(4,length/230+2)*3600000&&r.target<=now+15*60000);
-}
 function bearingFromALC(lat,lon){
  const rad=Math.PI/180,a=38.2822*rad,b=lat*rad,d=(lon+.558156)*rad;
  return (Math.atan2(Math.sin(d)*Math.cos(b),Math.cos(a)*Math.sin(b)-Math.sin(a)*Math.cos(b)*Math.cos(d))/rad+360)%360;
@@ -122,7 +110,7 @@ function matchBoard(callsign,op,route,board,now,p=null){
  // not an ETA prediction. The time shown to users always comes from AENA.
  const minutes=dist/Math.max(180,p.gs)*60;
  const near=(r,slack)=>Math.abs((r.target-now)/60000*(r.direction==='in'?1:-1)-minutes)<=slack+minutes*.5;
- const confirmed=route&&(!observed||route.direction===observed)?routeRows.filter(r=>IN_FLIGHT.has(r.state)&&compatible(r)&&near(r,dist>250?90:50)):[];
+ const confirmed=route&&(!observed||route.direction===observed)?routeRows.filter(r=>IN_FLIGHT.has(r.state)&&compatible(r)&&near(r,50)):[];
  if(confirmed.length===1)return {row:confirmed[0],confidence:'probable'};
  if(confirmed.length>1)return null;
  // A departing aircraft can already be airborne while AENA still says
@@ -136,7 +124,7 @@ function matchBoard(callsign,op,route,board,now,p=null){
  // Use the actually observed direction close to ALC, exact aircraft type,
  // angular compatibility with the other airport and a unique active AENA row.
  // Never infer another route when the known route and direction already agree.
- if(!observed||dist>120||(route?.direction===observed&&routeRows.some(r=>IN_FLIGHT.has(r.state)&&near(r,dist>250?90:50))))return null;
+ if(!observed||dist>120||(route?.direction===observed&&routeRows.some(r=>IN_FLIGHT.has(r.state)&&near(r,50))))return null;
  const bearing=bearingFromALC(p.lat,p.lon);
  const inferred=active.filter(r=>{
   if(r.direction!==observed||!r.type||!p.t||!compatible(r))return false;
@@ -157,7 +145,7 @@ function resolveLinks(results){
   const exact=group.filter(p=>p.confidence==='indicativo'),keep=exact.length===1?exact[0]:null;
   for(const p of group){if(p===keep)continue;p.number=null;p.link=null;p.confidence='ruta indicativa';p.gate='';p.parking='';p.target=null;p.timeKind=null}
  }
- return results.filter(p=>p.link||p.routeEligible||distanceNm(p)<=250).map(({routeEligible,...p})=>p);
+ return results.filter(p=>p.link||distanceNm(p)<=250);
 }
 async function json(url,timeout=10000){const headers={'Accept':'application/json','User-Agent':'CTA-Alicante-Radar-Beta/1.0'};if(new URL(url).hostname==='api.adsb.lol'&&process.env.ADSB_LOL_API_KEY)headers['x-api-key']=process.env.ADSB_LOL_API_KEY;const r=await fetch(url,{headers,signal:AbortSignal.timeout(timeout)});if(!r.ok){const e=new Error('HTTP '+r.status);e.status=r.status;e.retry=r.headers.get('Retry-After');throw e}return r.json()}
 // Whitelist only documented, optional readsb fields from the existing snapshot.
@@ -172,14 +160,14 @@ function flightTelemetry(p){
   outsideTemp:num('oat',-110,80),totalTemp:num('tat',-110,100),windDirection:num('wd',0,360),windSpeed:num('ws',0,250),
   qnh:num('nav_qnh',800,1100),roll:num('roll',-180,180),signal:num('rssi',-120,0),positionAge:num('seen_pos',0,180),positionSource:txt('type')};
 }
-function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now(),fetchNearMF=MF.getNear}){
+function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now()}){
  let board=[],boardAt=0,boardWarning='',planes=[],adsbAt=0,adsbWarn='',lastBoard=0,lastAdsb=0,blockedUntil=0,loadingBoard=null,loadingAdsb=null,lastLocal=0,localAt=0,localSamples=[];
  let weather=null,lastWeather=0,loadingWeather=null;
  async function refreshWeather(now){
   if(loadingWeather)return loadingWeather;if(lastWeather&&now-lastWeather<30*60000)return;lastWeather=now;
   loadingWeather=(async()=>{try{const d=await fetchJSON(METAR_URL,8000);const m=Array.isArray(d)?d.find(x=>x.icaoId==='LEAL'):null;if(m&&Number.isFinite(m.obsTime)&&Number.isFinite(m.temp))weather={observedAt:m.obsTime*1000,temp:m.temp,category:['VFR','MVFR','IFR','LIFR'].includes(m.fltCat)?m.fltCat:null,windDirection:m.wdir??null,windSpeed:m.wspd??null}}catch(e){}})().finally(()=>{loadingWeather=null});return loadingWeather;
  }
- const discoveredRoutes=new Map(),currentRoutes=new Map();
+ const discoveredRoutes=new Map();
  const routeCache=new Map();
  async function lookup(cs,now){
   const cached=routeCache.get(cs);if(cached&&now-cached.time<30*60000)return cached.value;
@@ -196,19 +184,16 @@ function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now
   return loadingBoard;
  }
  function knownRoute(cs){
-  const live=currentRoutes.get(cs);const pair=live&&clock()-live.at<6*3600000?live.pair:discoveredRoutes.get(cs)||ROUTE_INDEX[cs];if(!pair)return null;
+  const pair=discoveredRoutes.get(cs)||ROUTE_INDEX[cs];if(!pair)return null;
   const [origin,destination]=pair;
   if(origin!=='ALC'&&destination!=='ALC')return null;
   return {origin,destination,direction:destination==='ALC'?'in':'out',other:destination==='ALC'?origin:destination};
  }
  function batchCalls(now){
-  const exact=board.filter(r=>!r.cancelled&&r.target>=now-10*3600000&&r.target<=now+10*3600000&&/^\d+$/.test(r.number.slice(2))).map(r=>r.op+r.number.slice(2));
+  const exact=board.filter(r=>!r.cancelled&&r.target>=now-6*3600000&&r.target<=now+6*3600000&&/^\d+$/.test(r.number.slice(2))).map(r=>r.op+r.number.slice(2));
   // Known ALC routes, queried by callsign across the provider's worldwide coverage.
   // Maximum 780 indicatives in a single request; exact/current and discovered routes first.
-  const activePairs=new Set(board.filter(r=>!r.cancelled&&(r.direction==='out'||!r.done)&&r.target>=now-8*3600000&&r.target<=now+8*3600000).map(r=>r.origin+'|'+r.destination));
-  const preferred=Object.entries(ROUTE_INDEX).filter(([cs,p])=>activePairs.has(p.join('|'))).map(([cs])=>cs);
-  for(const [cs,x] of currentRoutes)if(now-x.at>=6*3600000)currentRoutes.delete(cs);
-  return [...new Set([...exact,...currentRoutes.keys(),...discoveredRoutes.keys(),...preferred,...Object.keys(ROUTE_INDEX)])].filter(cs=>/^[A-Z0-9]{4,8}$/.test(cs)&&NAMES[cs.slice(0,3)]).slice(0,780);
+  return [...new Set([...exact,...discoveredRoutes.keys(),...Object.keys(ROUTE_INDEX)])].filter(cs=>/^[A-Z0-9]{4,8}$/.test(cs)&&NAMES[cs.slice(0,3)]).slice(0,780);
  }
  function samples(d,now){
   if(!Array.isArray(d.ac))throw Error('Formato ADS-B');
@@ -232,23 +217,14 @@ function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now
     try{const local=samples(await fetchJSON(LOCAL_URL),now);localAt=local.stamp;localSamples=local.ac;successful=true}
     catch(e){if(e.status===429){quota(e);warning+=' Cuota ADS-B alcanzada en búsqueda local.'}else warning+=' Búsqueda local temporalmente no disponible.'}
    }
-   let localMF=[];
-   if(process.env.MAPFLIGHTS_API_KEY||fetchNearMF!==MF.getNear){
-    try{const response=await fetchNearMF();if(response.ok&&!response.stale){const raw=response.data,stamp=Number(raw.now)||now;
-     localMF=(raw.ac||[]).filter(p=>(p.origin==='LEAL'||p.dest==='LEAL')&&Number.isFinite(p.ageS)&&p.ageS<=180&&NAMES[upper(p.callsign).slice(0,3)]).map(p=>({
-      hex:p.hex,flight:p.callsign,lat:p.lat,lon:p.lon,alt_baro:p.onGround?'ground':p.altBaro,gs:p.gsEst?null:p.gs,track:p.trackEst?null:p.track,t:p.typecode,r:p.registration,baro_rate:p.baroRate,positionAt:stamp-p.ageS*1000,type:'map.flights',_mfRoute:(ICAO_IATA[p.origin]&&ICAO_IATA[p.dest])?{origin:ICAO_IATA[p.origin],destination:ICAO_IATA[p.dest],direction:p.dest==='LEAL'?'in':'out',other:p.dest==='LEAL'?ICAO_IATA[p.origin]:ICAO_IATA[p.dest]}:null
-     }));successful=true;adsbAt=Math.max(adsbAt,stamp);
-    }}catch(e){}
-   }
    if(!successful){adsbWarn=warning||'Sin actualización ADS-B';return}
-   adsbAt=Math.max(global.stamp,localAt,adsbAt);
+   adsbAt=Math.max(global.stamp,localAt);
    const newest=new Map();
    for(const p of [...localSamples,...global.ac]){if(now-p.positionAt>10*60000)continue;const k=str(p.hex)||upper(p.flight);if(!newest.has(k)||p.positionAt>newest.get(k).positionAt)newest.set(k,p)}
-   for(const p of localMF){const k=str(p.hex)||upper(p.flight);if(!newest.has(k)&&Number.isFinite(p.lat)&&Number.isFinite(p.lon))newest.set(k,p)}
    const candidates=[...newest.values()].sort((a,b)=>(distanceNm(a)??Infinity)-(distanceNm(b)??Infinity)).slice(0,160);let results=[];
    for(let i=0;i<candidates.length;i+=10)results.push(...await Promise.all(candidates.slice(i,i+10).map(async p=>{
     const cs=upper(p.flight),op=cs.slice(0,3);
-    let r=p._mfRoute||knownRoute(cs),vrs=null;
+    let r=knownRoute(cs),vrs=null;
     if(!r&&distanceNm(p)<=250){vrs=await lookup(cs,now);r=routeALC(vrs);if(r&&discoveredRoutes.size<200)discoveredRoutes.set(cs,[r.origin,r.destination])}
     const match=matchBoard(cs,op,r,board,now,p);
     if(!r&&!match)return null;
@@ -263,23 +239,21 @@ function createRadar({fetchAena,selectPax=null,fetchJSON=json,clock=()=>Date.now
     // A wide-area lookup is only a likely ALC movement when an active/plausible
     // AENA route also matches; never treat an old static route as certainty.
     const km=Math.hypot((p.lat-38.2822)*111.32,(p.lon+0.558156)*111.32*Math.cos(38.2822*Math.PI/180));
-    const routeEligible=!!r&&plausibleRoute(p,r,board,now);if(km>250*1.852&&!match&&!routeEligible)return null;
-    const row=match?.row,final=row||r;if(row)currentRoutes.set(cs,{at:now,pair:[row.origin,row.destination]});
-    return {routeEligible,id:str(p.hex)||cs,callsign:cs,op,company:NAMES[op],number:row?.number||null,link:row?.id||null,confidence:match?.confidence||'ruta indicativa',origin:final.origin,destination:final.destination,direction:final.direction,lat:p.lat,lon:p.lon,heading:Number.isFinite(p.track)?p.track:null,altitude:p.alt_baro??null,speed:p.gs??null,type:str(p.t),registration:str(p.r),positionAt:p.positionAt,telemetry:flightTelemetry(p),gate:row?.gate||'',parking:row?.parking||'',target:row?.target??null,timeKind:row?.timeKind||null};
+    if(km>250*1.852&&!match)return null;
+    const row=match?.row,final=row||r;
+    return {id:str(p.hex)||cs,callsign:cs,op,company:NAMES[op],number:row?.number||null,link:row?.id||null,confidence:match?.confidence||'ruta indicativa',origin:final.origin,destination:final.destination,direction:final.direction,lat:p.lat,lon:p.lon,heading:Number.isFinite(p.track)?p.track:null,altitude:p.alt_baro??null,speed:p.gs??null,type:str(p.t),registration:str(p.r),positionAt:p.positionAt,telemetry:flightTelemetry(p),gate:row?.gate||'',parking:row?.parking||'',target:row?.target??null,timeKind:row?.timeKind||null};
    })));
    planes=resolveLinks(results.filter(Boolean));adsbWarn=warning;
   }catch(e){if(e.status===429){const n=Number(e.retry);blockedUntil=now+Math.max(PERIOD,Number.isFinite(n)&&n>0?n*1000:3600000);adsbWarn='Límite gratuito ADS-B alcanzado; reintento diferido.'}else adsbWarn='No se ha podido actualizar ADS-B. Las posiciones anteriores pueden estar desfasadas.'}})().finally(()=>{loadingAdsb=null});
   return loadingAdsb;
  }
- async function getRadar(){
+ return async function getRadar(){
   const now=clock();const w=refreshWeather(now);await refreshBoard(now);await refreshPositions(clock());await w;
-  const current=clock();return {ok:true,board,planes:planes.filter(p=>current-p.positionAt<=10*60000),boardAt,adsbAt,localAt,adsbAuthenticated:!!process.env.ADSB_LOL_API_KEY,weather:weather&&current-weather.observedAt<2*3600000?weather:null,coverage:'global-callsign',matchingVersion:8,routeIndexSize:Object.keys(ROUTE_INDEX).length,boardWarning,adsbWarning:adsbWarn,refreshSeconds:PERIOD/1000,now:current,sources:{positions:'adsb.lol (ODbL 1.0)',routes:'VRS standing-data (CC0)',times:'AENA'}};
- }
- return getRadar;
+  const current=clock();return {ok:true,board,planes:planes.filter(p=>current-p.positionAt<=10*60000),boardAt,adsbAt,localAt,adsbAuthenticated:!!process.env.ADSB_LOL_API_KEY,weather:weather&&current-weather.observedAt<2*3600000?weather:null,coverage:'global-callsign',matchingVersion:6,routeIndexSize:Object.keys(ROUTE_INDEX).length,boardWarning,adsbWarning:adsbWarn,refreshSeconds:PERIOD/1000,now:current,sources:{positions:'adsb.lol (ODbL 1.0)',routes:'VRS standing-data (CC0)',times:'AENA'}};
+ };
 }
 function register(app,options){
  const get=createRadar(options);
- MF.register(app);
  app.get('/radar-cta-test',async(req,res)=>{
   const origin=req.get('Origin');if(origin&&origin!==ORIGIN)return res.status(403).json({ok:false,error:'Radar solo en CTA de pruebas'});
   res.header('Access-Control-Allow-Origin',ORIGIN);res.header('Vary','Origin');res.header('Cache-Control','no-store');
