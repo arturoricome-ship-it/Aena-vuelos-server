@@ -18,7 +18,8 @@ function clean(days){
  const output={};
  for(const [d,s] of Object.entries(days)){
   if(!/^20\d\d-\d\d-\d\d$/.test(d)||new Date(d+'T00:00:00Z').toISOString().slice(0,10)!==d)throw Error();
-  if(typeof s!=='string'||! /^(off|work(?:\|(?:[01]\d|2[0-3]):[0-5]\d\|(?:[01]\d|2[0-3]):[0-5]\d){1,2})$/.test(s))throw Error();
+  if(typeof s==="string"&&s.split("|").length===2)throw Error();
+  if(typeof s!=='string'||! /^(off|libre|(?:vacaciones|baja|festivo|permiso)(?:\|(?:[01]\d|2[0-3]):[0-5]\d){0,2}|work(?:\|(?:[01]\d|2[0-3]):[0-5]\d\|(?:[01]\d|2[0-3]):[0-5]\d){1,2})$/.test(s))throw Error();
   output[d]=s;
  }
  return output;
@@ -81,7 +82,7 @@ function mount({dir=process.env.CTA_WIDGET_DIR,secret=process.env.CTA_WIDGET_KEY
   const r=records.get(index.get(hash(m[1])));
   if(r&&r.until>Date.now())return r;
  }
- const dump=r=>({days:r.days,revision:r.revision,updated:r.updated});
+ const dump=(r,req)=>({days:req.body.format===2?r.days:Object.fromEntries(Object.entries(r.days).map(([k,v])=>[k,v.startsWith("work|")?v:"off"])),revision:r.revision,updated:r.updated});
  api.post('/enable',limit,wrap(async(req,res)=>{
   let p;
   try{p=await verify(req.body.credential)}catch{return res.sendStatus(401)}
@@ -105,12 +106,12 @@ function mount({dir=process.env.CTA_WIDGET_DIR,secret=process.env.CTA_WIDGET_KEY
   const r=records.get(codes.get(hash(req.body.code)));
   if(!r||r.expires<Date.now())return res.sendStatus(401);
   const token=random();save({...r,reader:hash(token),code:null});
-  res.json({...dump(r),token});
+  res.json({...dump(r,req),token});
  }));
  api.post('/read',wrap((req,res)=>{
   const r=from(req,readers);
   if(!r)return res.sendStatus(401);
-  res.json(req.body.revision===r.revision?{revision:r.revision}:dump(r));
+  res.json(req.body.revision===r.revision?{revision:r.revision}:dump(r,req));
  }));
  api.post('/leave',wrap((req,res)=>{
   const r=from(req,readers);if(!r)return res.sendStatus(401);
