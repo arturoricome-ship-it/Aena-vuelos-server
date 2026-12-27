@@ -2,6 +2,12 @@ const express = require('express');
 const { chromium } = require('playwright');
 
 const app = express();
+try {
+  app.use('/cta-widget/v1',require('./widget')());
+} catch(error) {
+  console.error('CTA Turnos no disponible. Revisar configuración y volumen.');
+  app.use('/cta-widget/v1', (req,res)=>res.sendStatus(503));
+}
 const PORT = process.env.PORT || 3000;
 
 let cache = { llegadas: null, salidas: null, ts_llegadas: 0, ts_salidas: 0 };
